@@ -1,0 +1,903 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Document Processing Agent — provisions S3, ECR, AgentCore Memory, an ARM64
+  CodeBuild project (builds + pushes the agent Docker image from an S3 source
+  zip), and the AgentCore Runtime. Designed to be deployed directly from the
+  companion notebook, which uploads the source zip and creates this stack.
+
+# ============================================================================
+# PARAMETERS
+# ============================================================================
+Parameters:
+
+  StackPrefix:
+    Type: String
+    Default: mtcache-agent
+    Description: Short prefix used in all resource names (lowercase, hyphens OK)
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+
+  AgentName:
+    Type: String
+    Default: docProcessingAgent
+    Description: AgentCore Runtime name (alphanumeric + underscores, starts with letter)
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+
+  MemoryName:
+    Type: String
+    Default: docAgentMemory
+    Description: AgentCore Memory name (alphanumeric + underscores, starts with letter)
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-5
+    Description: Bedrock cross-region inference profile for the agent
+
+  ArtifactMcpArn:
+    Type: String
+    Default: ""
+    Description: >
+      Optional ARN of the Artifact MCP Server AgentCore Runtime. When set, the
+      agent connects to it for HTML/PDF/JSON/DOCX/PPTX generation via SigV4 MCP.
+
+  SourceBucket:
+    Type: String
+    Description: >
+      S3 bucket that holds the agent source zip. The notebook creates this
+      bucket and uploads the zip before deploying the stack.
+
+  SourceKey:
+    Type: String
+    Default: source/doc-processing-agent.zip
+    Description: S3 key of the agent source zip inside SourceBucket
+
+  SourceVersion:
+    Type: String
+    Default: v1
+    Description: >
+      Change this value (e.g. to a content hash) to force CodeBuild to rebuild
+      the image on a stack update when the source zip content changes.
+
+  EnableRedis:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When true, provisions a VPC + ElastiCache for Redis + VPC endpoints and
+      runs the AgentCore Runtime in VPC mode with IMAGE_CACHE_BACKEND=redis.
+      When false, the runtime stays PUBLIC and uses the in-process LRU cache.
+
+  VpcCidr:
+    Type: String
+    Default: "10.42.0.0/16"
+    Description: CIDR for the dedicated VPC created when EnableRedis=true.
+
+  RedisNodeType:
+    Type: String
+    Default: cache.t4g.micro
+    Description: ElastiCache for Redis node type.
+
+  AgentSubnetAZA:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1a
+    Description: >
+      First AZ for the private subnets. MUST be an AgentCore-supported AZ
+      (us-east-1: use1-az1=us-east-1c, use1-az2=us-east-1d, use1-az4=us-east-1a).
+      Do NOT use us-east-1b (use1-az6) — AgentCore rejects it.
+
+  AgentSubnetAZB:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1c
+    Description: Second AZ for the private subnets. Must be AgentCore-supported.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "Naming"}
+        Parameters: [StackPrefix, AgentName, MemoryName]
+      - Label: {default: "Agent"}
+        Parameters: [BedrockModelId]
+      - Label: {default: "Source"}
+        Parameters: [SourceBucket, SourceKey]
+      - Label: {default: "Cache (Redis)"}
+        Parameters: [EnableRedis, VpcCidr, RedisNodeType]
+
+# ============================================================================
+# CONDITIONS
+# ============================================================================
+Conditions:
+  UseRedis: !Equals [!Ref EnableRedis, "true"]
+
+# ============================================================================
+# RESOURCES
+# ============================================================================
+Resources:
+
+  # --------------------------------------------------------------------------
+  # S3 — document storage + session artifacts
+  # --------------------------------------------------------------------------
+  # Access-log bucket for DocumentsBucket (S3 server access logging target).
+  LogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "${StackPrefix}-logs-${AWS::AccountId}"
+      AccessControl: LogDeliveryWrite
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Log bucket logs to itself (standard pattern) to satisfy "every bucket
+      # must have access logging" without creating a logging chain.
+      LoggingConfiguration:
+        LogFilePrefix: self-access-logs/
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${StackPrefix}-docs-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LoggingConfiguration:
+        DestinationBucketName: !Ref LogBucket
+        LogFilePrefix: documents-access-logs/
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # ==========================================================================
+  # NETWORKING + ELASTICACHE (only when EnableRedis=true)
+  # A dedicated VPC with 2 private subnets, an ElastiCache Redis cluster, and
+  # VPC endpoints (S3 gateway + interface endpoints for Bedrock, AgentCore,
+  # CloudWatch Logs, ECR) so the VPC-mode runtime keeps its egress to AWS
+  # services after losing the default public route.
+  # ==========================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: UseRedis
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-vpc"}]
+
+  # NOTE: AgentCore Runtime supports only specific AZs. In us-east-1 the
+  # supported zone-ids are use1-az1/az2/az4. We pin to two supported AZs via
+  # the AgentSubnetAZ parameters rather than !GetAZs (which may pick az6/1b,
+  # which AgentCore rejects with "unsupported availability zones").
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 8]]
+      AvailabilityZone: !Ref AgentSubnetAZA
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-private-a"}]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 8]]
+      AvailabilityZone: !Ref AgentSubnetAZB
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-private-b"}]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-private-rt"}]
+
+  SubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: UseRedis
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetA
+
+  SubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: UseRedis
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetB
+
+  # Security group for the runtime's VPC ENIs.
+  RuntimeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseRedis
+    Properties:
+      GroupDescription: !Sub "${StackPrefix} AgentCore runtime ENIs"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 0.0.0.0/0, Description: "all egress (to VPC endpoints + Redis)"}
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-runtime-sg"}]
+
+  # Security group for Redis: allow 6379 from the runtime SG only.
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseRedis
+    Properties:
+      GroupDescription: !Sub "${StackPrefix} ElastiCache Redis"
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-redis-sg"}]
+
+  RedisIngressFromRuntime:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseRedis
+    Properties:
+      GroupId: !Ref RedisSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      SourceSecurityGroupId: !Ref RuntimeSecurityGroup
+      Description: Redis from runtime ENIs
+
+  # Interface endpoints share this SG (443 from within the VPC).
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseRedis
+    Properties:
+      GroupDescription: !Sub "${StackPrefix} VPC interface endpoints"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref VpcCidr, Description: "HTTPS from VPC"}
+      Tags: [{Key: Name, Value: !Sub "${StackPrefix}-endpoint-sg"}]
+
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: UseRedis
+    Properties:
+      Description: !Sub "${StackPrefix} redis subnets"
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+
+  # Auto-generated Redis AUTH token (never hardcoded). ElastiCache AuthToken
+  # rules: 16-128 printable chars excluding / " @ and spaces — ExcludePunctuation
+  # keeps the generated value within that set.
+  # Customer-managed KMS key used to encrypt the Redis AUTH secret (CKV_AWS_149
+  # requires a CMK rather than the default aws/secretsmanager key).
+  RedisSecretKey:
+    Type: AWS::KMS::Key
+    Condition: UseRedis
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub "${StackPrefix} CMK for the Redis AUTH secret"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableRootAccountAdmin
+            Effect: Allow
+            Principal: {AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"}
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: AllowSecretsManagerUse
+            Effect: Allow
+            Principal: {Service: secretsmanager.amazonaws.com}
+            Action: [kms:Decrypt, kms:GenerateDataKey, kms:CreateGrant, kms:DescribeKey]
+            Resource: "*"
+      Tags: [{Key: Workshop, Value: !Ref StackPrefix}]
+
+  RedisSecretKeyAlias:
+    Type: AWS::KMS::Alias
+    Condition: UseRedis
+    Properties:
+      AliasName: !Sub "alias/${StackPrefix}-redis-auth"
+      TargetKeyId: !Ref RedisSecretKey
+
+  RedisAuthSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: UseRedis
+    Properties:
+      Name: !Sub "${StackPrefix}-redis-auth"
+      Description: !Sub "${StackPrefix} ElastiCache Redis AUTH token"
+      KmsKeyId: !Ref RedisSecretKey
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  RedisCluster:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Condition: UseRedis
+    Properties:
+      ReplicationGroupDescription: !Sub "${StackPrefix} document cache"
+      Engine: redis
+      CacheNodeType: !Ref RedisNodeType
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      SecurityGroupIds: [!Ref RedisSecurityGroup]
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      # AuthToken requires TransitEncryptionEnabled: true (set above). Resolved
+      # from Secrets Manager at deploy time; no secret value appears in the template.
+      AuthToken: !Sub "{{resolve:secretsmanager:${RedisAuthSecret}}}"
+      Port: 6379
+      Tags: [{Key: Workshop, Value: !Ref StackPrefix}]
+
+  # ---- VPC endpoints to restore egress in VPC mode ----
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  BedrockEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-runtime"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  AgentCoreEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-agentcore"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseRedis
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  # --------------------------------------------------------------------------
+  # ECR — container registry
+  # --------------------------------------------------------------------------
+  AgentECRRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RepositoryName: !Sub "${StackPrefix}-agent"
+      EmptyOnDelete: true
+      ImageTagMutability: MUTABLE
+      EncryptionConfiguration:
+        EncryptionType: KMS
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # --------------------------------------------------------------------------
+  # AgentCore Memory
+  # --------------------------------------------------------------------------
+  AgentMemory:
+    Type: AWS::BedrockAgentCore::Memory
+    Properties:
+      Name: !Join
+        - "_"
+        - - !Join ["_", !Split ["-", !Ref StackPrefix]]
+          - !Ref MemoryName
+      Description: !Sub "Short-term + long-term memory for ${StackPrefix} doc processing agent"
+      EventExpiryDuration: 30
+
+  # --------------------------------------------------------------------------
+  # IAM — AgentCore Runtime execution role
+  # --------------------------------------------------------------------------
+  AgentExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackPrefix}-agent-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: AgentCoreExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ECRPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !GetAtt AgentECRRepository.Arn
+              - Sid: ECRToken
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/*"
+              - Sid: XRay
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: "*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: bedrock-agentcore
+              - Sid: WorkloadToken
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*"
+              - Sid: Bedrock
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+              - Sid: Transcribe
+                Effect: Allow
+                Action:
+                  - transcribe:StartTranscriptionJob
+                  - transcribe:GetTranscriptionJob
+                  - transcribe:ListTranscriptionJobs
+                Resource: "*"
+              - Sid: InvokeArtifactMcpRuntime
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                Resource:
+                  - !Sub "arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*"
+              - Sid: S3Documents
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DocumentsBucket.Arn
+                  - !Sub "${DocumentsBucket.Arn}/*"
+              - Sid: AgentCoreMemory
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:CreateEvent
+                  - bedrock-agentcore:ListEvents
+                  - bedrock-agentcore:GetMemory
+                  - bedrock-agentcore:RetrieveMemoryRecords
+                Resource: "*"
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # --------------------------------------------------------------------------
+  # IAM — CodeBuild role
+  # --------------------------------------------------------------------------
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackPrefix}-codebuild-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeBuildPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*"
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                  - ecr:PutImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                Resource: !GetAtt AgentECRRepository.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${SourceBucket}/*"
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # --------------------------------------------------------------------------
+  # IAM — Lambda custom resource role
+  # --------------------------------------------------------------------------
+  CustomResourceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackPrefix}-custom-resource-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TriggerCodeBuild
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                  - codebuild:BatchGetProjects
+                Resource: !GetAtt AgentImageBuildProject.Arn
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # --------------------------------------------------------------------------
+  # SSM Parameters — expose key resource IDs to the notebook
+  # --------------------------------------------------------------------------
+  ParamDocsBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${StackPrefix}/docs-bucket"
+      Type: String
+      Value: !Ref DocumentsBucket
+
+  ParamECRUri:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${StackPrefix}/ecr-uri"
+      Type: String
+      Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgentECRRepository}"
+
+  ParamMemoryId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${StackPrefix}/memory-id"
+      Type: String
+      Value: !GetAtt AgentMemory.MemoryId
+
+  ParamExecutionRoleArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${StackPrefix}/execution-role-arn"
+      Type: String
+      Value: !GetAtt AgentExecutionRole.Arn
+
+  ParamAgentRuntimeId:
+    Type: AWS::SSM::Parameter
+    DependsOn: AgentRuntime
+    Properties:
+      Name: !Sub "/${StackPrefix}/agent-runtime-id"
+      Type: String
+      Value: !GetAtt AgentRuntime.AgentRuntimeId
+
+  # --------------------------------------------------------------------------
+  # CodeBuild — builds the ARM64 Docker image from S3 source and pushes to ECR
+  # --------------------------------------------------------------------------
+  AgentImageBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${StackPrefix}-image-build"
+      Description: !Sub "Build and push ${StackPrefix} ARM64 agent Docker image to ECR"
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: AWS_ACCOUNT_ID
+            Value: !Ref AWS::AccountId
+          - Name: ECR_REPO_URI
+            Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgentECRRepository}"
+          - Name: IMAGE_TAG
+            Value: !Ref SourceVersion
+      Source:
+        Type: S3
+        Location: !Sub "${SourceBucket}/${SourceKey}"
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - echo Logging in to ECR...
+                - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REPO_URI
+                - ls -la
+            build:
+              commands:
+                - echo Building ARM64 Docker image tag $IMAGE_TAG...
+                - docker build --platform linux/arm64 -t $ECR_REPO_URI:$IMAGE_TAG .
+            post_build:
+              commands:
+                - echo Pushing image to ECR...
+                - docker push $ECR_REPO_URI:$IMAGE_TAG
+                - echo Build complete. Image pushed to $ECR_REPO_URI:$IMAGE_TAG
+      TimeoutInMinutes: 30
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  # --------------------------------------------------------------------------
+  # Lambda — CloudFormation custom resource to trigger CodeBuild
+  # --------------------------------------------------------------------------
+  CodeBuildTriggerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${StackPrefix}-codebuild-trigger"
+      Handler: index.handler
+      Role: !GetAtt CustomResourceRole.Arn
+      Runtime: python3.12
+      Timeout: 900
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import json
+          import logging
+          import time
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def handler(event, context):
+              logger.info('Event: %s', json.dumps(event))
+              try:
+                  if event['RequestType'] == 'Delete':
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+                  project_name = event['ResourceProperties']['ProjectName']
+                  codebuild = boto3.client('codebuild')
+                  response = codebuild.start_build(projectName=project_name)
+                  build_id = response['build']['id']
+                  logger.info('Started build: %s', build_id)
+                  max_wait = context.get_remaining_time_in_millis() / 1000 - 30
+                  start = time.time()
+                  while True:
+                      if time.time() - start > max_wait:
+                          cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': 'Build timed out'})
+                          return
+                      builds = codebuild.batch_get_builds(ids=[build_id])
+                      status = builds['builds'][0]['buildStatus']
+                      logger.info('Build status: %s', status)
+                      if status == 'SUCCEEDED':
+                          cfnresponse.send(event, context, cfnresponse.SUCCESS, {'BuildId': build_id})
+                          return
+                      if status in ['FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT']:
+                          cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': f'Build {status}', 'BuildId': build_id})
+                          return
+                      time.sleep(30)
+              except Exception as e:
+                  logger.error('Error: %s', str(e))
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+      Tags:
+        - {Key: Workshop, Value: !Ref StackPrefix}
+
+  TriggerImageBuild:
+    Type: Custom::CodeBuildTrigger
+    DependsOn:
+      - AgentECRRepository
+      - AgentImageBuildProject
+      - CodeBuildTriggerFunction
+    Properties:
+      ServiceToken: !GetAtt CodeBuildTriggerFunction.Arn
+      ProjectName: !Ref AgentImageBuildProject
+      # SourceVersion changes on each source-content change, forcing a rebuild
+      # of the custom resource (and therefore a new CodeBuild run) on stack update.
+      SourceVersion: !Ref SourceVersion
+
+  # --------------------------------------------------------------------------
+  # AgentCore Runtime
+  # --------------------------------------------------------------------------
+  AgentRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    DependsOn: TriggerImageBuild
+    Properties:
+      AgentRuntimeName: !Join
+        - "_"
+        - - !Join ["_", !Split ["-", !Ref StackPrefix]]
+          - !Ref AgentName
+      Description: !Sub "Document processing agent — ${StackPrefix}"
+      RoleArn: !GetAtt AgentExecutionRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgentECRRepository}:${SourceVersion}"
+      NetworkConfiguration: !If
+        - UseRedis
+        - NetworkMode: VPC
+          NetworkModeConfig:
+            Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+            SecurityGroups: [!Ref RuntimeSecurityGroup]
+        - NetworkMode: PUBLIC
+      EnvironmentVariables:
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        AWS_REGION: !Ref AWS::Region
+        AGENT_SESSION_BUCKET: !Ref DocumentsBucket
+        AGENTCORE_MEMORY_ID: !GetAtt AgentMemory.MemoryId
+        AGENTCORE_REGION: !Ref AWS::Region
+        ARTIFACT_MCP_ARN: !Ref ArtifactMcpArn
+        # Cache backend: redis when the Redis stack is provisioned, else LRU.
+        IMAGE_CACHE_BACKEND: !If [UseRedis, "redis", "lru"]
+        REDIS_ENDPOINT: !If [UseRedis, !GetAtt RedisCluster.PrimaryEndPoint.Address, ""]
+        REDIS_PORT: !If [UseRedis, !GetAtt RedisCluster.PrimaryEndPoint.Port, "6379"]
+        REDIS_TLS: "true"
+        # Injected from Secrets Manager at deploy time; empty in LRU mode.
+        REDIS_AUTH_TOKEN: !If [UseRedis, !Sub "{{resolve:secretsmanager:${RedisAuthSecret}}}", ""]
+        IMAGE_CACHE_TTL_SECONDS: "86400"
+        # SourceVersion tracks the built image content. Changing it on a stack
+        # update forces AgentCore Runtime to redeploy and pull the new :latest image.
+        AGENT_SOURCE_VERSION: !Ref SourceVersion
+      Tags:
+        Workshop: !Ref StackPrefix
+
+  # --------------------------------------------------------------------------
+  # CloudWatch Logs — vended log delivery for AgentCore Runtime
+  # --------------------------------------------------------------------------
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: AgentRuntime
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/bedrock-agentcore/${AgentRuntime.AgentRuntimeId}"
+      RetentionInDays: 14
+
+  LogsDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    DependsOn: AgentLogGroup
+    Properties:
+      Name: !Sub "${AgentRuntime.AgentRuntimeId}-logs-source"
+      LogType: APPLICATION_LOGS
+      ResourceArn: !GetAtt AgentRuntime.AgentRuntimeArn
+
+  LogsDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    DependsOn: AgentLogGroup
+    Properties:
+      Name: !Sub "${AgentRuntime.AgentRuntimeId}-logs-dest"
+      DeliveryDestinationType: CWL
+      DestinationResourceArn: !GetAtt AgentLogGroup.Arn
+
+  LogsDelivery:
+    Type: AWS::Logs::Delivery
+    DependsOn: [LogsDeliverySource, LogsDeliveryDestination]
+    Properties:
+      DeliverySourceName: !Ref LogsDeliverySource
+      DeliveryDestinationArn: !GetAtt LogsDeliveryDestination.Arn
+
+# ============================================================================
+# OUTPUTS
+# ============================================================================
+Outputs:
+
+  DocumentsBucket:
+    Description: S3 bucket for documents and reports
+    Value: !Ref DocumentsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-DocumentsBucket"
+
+  ECRRepositoryUri:
+    Description: ECR repository URI for the agent image
+    Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgentECRRepository}"
+    Export:
+      Name: !Sub "${AWS::StackName}-ECRUri"
+
+  AgentMemoryId:
+    Description: AgentCore Memory resource ID
+    Value: !GetAtt AgentMemory.MemoryId
+    Export:
+      Name: !Sub "${AWS::StackName}-MemoryId"
+
+  AgentRuntimeId:
+    Description: AgentCore Runtime ID
+    Value: !GetAtt AgentRuntime.AgentRuntimeId
+    Export:
+      Name: !Sub "${AWS::StackName}-AgentRuntimeId"
+
+  AgentRuntimeArn:
+    Description: AgentCore Runtime ARN
+    Value: !GetAtt AgentRuntime.AgentRuntimeArn
+    Export:
+      Name: !Sub "${AWS::StackName}-AgentRuntimeArn"
+
+  AgentExecutionRoleArn:
+    Description: IAM execution role ARN used by the AgentCore Runtime
+    Value: !GetAtt AgentExecutionRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ExecutionRoleArn"
+
+  CodeBuildProjectName:
+    Description: CodeBuild project used to rebuild the Docker image
+    Value: !Ref AgentImageBuildProject
+
+  RedisEndpoint:
+    Condition: UseRedis
+    Description: ElastiCache for Redis primary endpoint (VPC-internal only)
+    Value: !Sub "${RedisCluster.PrimaryEndPoint.Address}:${RedisCluster.PrimaryEndPoint.Port}"

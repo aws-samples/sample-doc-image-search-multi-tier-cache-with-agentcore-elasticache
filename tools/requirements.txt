@@ -1,0 +1,23 @@
+strands-agents>=0.1.8
+strands-agents-tools>=0.1.6
+fastapi==0.115.12
+uvicorn==0.34.2
+pydantic==2.11.4
+boto3>=1.35.0
+pypdf>=4.0.0
+pypdfium2>=4.0.0
+reportlab>=4.0.0
+Pillow>=10.0.0
+matplotlib>=3.9.0
+numpy>=1.26.0
+python-dotenv
+mcp>=1.0.0
+httpx>=0.27.0
+pymediainfo>=6.1.0
+# Deterministic, library-only document extraction (no model calls on turn 1)
+pytesseract>=0.3.10
+python-docx>=1.1.0
+python-pptx>=0.6.23
+openpyxl>=3.1.0
+# Redis cache backend (Amazon ElastiCache for Redis); LRU is the fallback
+redis>=5.0.0

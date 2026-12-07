@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>High-performance document and image search with Amazon Bedrock AgentCore and Amazon ElastiCache</title>
+<style>
+  :root { --ink:#16191f; --sub:#5f6b7a; --line:#e3e8ee; --code-bg:#f4f6f8; --band:#f0f6ff; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+         color:var(--ink); line-height:1.65; max-width:820px; margin:0 auto; padding:32px 20px 80px; }
+  h1 { font-size:29px; line-height:1.25; margin:0 0 16px; }
+  h2 { font-size:22px; margin:38px 0 12px; padding-bottom:6px; border-bottom:2px solid var(--line); }
+  h3 { font-size:17px; margin:24px 0 8px; }
+  p { margin:12px 0; }
+  ul,ol { margin:12px 0; padding-left:24px; }
+  li { margin:6px 0; }
+  code { font-family:"SF Mono",Menlo,Consolas,monospace; font-size:13px; background:var(--code-bg);
+         padding:1px 5px; border-radius:4px; }
+  pre { background:var(--code-bg); border:1px solid var(--line); border-radius:8px; padding:14px 16px;
+        overflow-x:auto; font-size:13px; line-height:1.5; }
+  pre code { background:none; padding:0; }
+  table { border-collapse:collapse; width:100%; margin:16px 0; font-size:14px; }
+  th,td { border:1px solid var(--line); padding:8px 10px; text-align:left; }
+  th { background:var(--band); font-weight:600; }
+  td.num, th.num { text-align:right; }
+  .lead { font-size:17px; color:var(--sub); }
+  .fig { background:var(--code-bg); border:1px solid var(--line); border-radius:8px; padding:16px;
+         font-family:"SF Mono",Menlo,Consolas,monospace; font-size:12px; white-space:pre; overflow-x:auto; }
+  .caption { color:var(--sub); font-size:13px; font-style:italic; margin:8px 0 0; }
+</style>
+</head>
+<body>
+
+<h1>High-performance document and image search using a multi-tiered cache with Amazon Bedrock AgentCore and Amazon ElastiCache</h1>
+
+<p class="lead">Conversational document agents spend most of their cost and latency in one place: reading the document. A user uploads a PDF, asks a question, and the agent downloads the file, runs vision extraction over every page, and answers. When the user asks a follow-up, a naive agent repeats all of that work. For a 25-page scanned report, that means re-downloading tens of megabytes and re-running vision on content the agent processed one turn earlier.</p>
+
+<p>In this post, we show how to remove that repeated work with a multi-tiered cache built on Amazon Bedrock AgentCore and Amazon ElastiCache. The design extracts each document once, answers follow-up turns from a cached summary and cached text, and sends only the specific page images a question needs to the foundation model. On an image-heavy document, warm follow-up turns respond in a fraction of the cold-start time and skip the vision cost entirely.</p>
+
+<h2>The challenge: every turn re-reads the document</h2>
+<p>A document agent handles a sequence of related questions about the same file. The first turn is unavoidably expensive: the file must be fetched and its content extracted. The problem is the turns after that. Three costs repeat on every naive follow-up turn:</p>
+<ul>
+  <li><strong>Re-download.</strong> The raw file is pulled from Amazon Simple Storage Service (Amazon S3) again, often tens of megabytes.</li>
+  <li><strong>Re-extraction.</strong> Text is re-parsed, and scanned pages are re-run through optical character recognition (OCR) or a vision model.</li>
+  <li><strong>Re-rasterization and re-vision.</strong> To answer a question about a figure on page 4, the agent renders the page to an image and calls a vision model, even if it did the same thing on the previous turn.</li>
+</ul>
+<p>For a single-question interaction, none of this matters. For a multi-turn conversation over an image-heavy document, it dominates both the latency the user feels and the token cost.</p>
+
+<h2>Solution overview</h2>
+<p>The core idea is to separate the work the agent does into tiers ordered by cost, compute each tier once, and cache the result in Amazon ElastiCache so later turns reuse it. The tiers, from cheapest to most expensive to produce, are:</p>
+<ol>
+  <li><strong>Full text</strong> — the deterministically extracted text of the document.</li>
+  <li><strong>Summary</strong> — a compact, structured summary of that text that includes a per-page inventory of which figures and images appear on each page.</li>
+  <li><strong>Page image encodings</strong> — each page rendered once to a PNG bitmap, addressable by page number.</li>
+  <li><strong>Vision results</strong> — a foundation model's answer about a specific page for a specific question.</li>
+</ol>
+<p>A follow-up turn reads from the cheapest tier that can answer the question and escalates to a more expensive tier only when the cheaper one is insufficient. The escalation is an explicit tool call the agent makes, not an automatic behavior, which keeps cheap turns cheap.</p>
+<p>Amazon Bedrock AgentCore Runtime makes this practical for two reasons. First, it routes the same <code>runtimeSessionId</code> to the same microVM instance for the life of a session, so an open cache connection and warm state persist across turns. Second, it provides a managed container contract — the agent serves <code>POST /invocations</code> and <code>GET /ping</code> on port 8080, and AgentCore delivers the session id in the <code>X-Amzn-Bedrock-AgentCore-Runtime-Session-Id</code> header — so the application code focuses on agent logic while the runtime handles scaling and isolation.</p>
+<p>Amazon ElastiCache holds every tier keyed by document content hash. Because the cache is external to the microVM, it is durable across microVM recycles and shared across sessions and replicas: a document opened by one user, or the same user in a later session, resolves to the same cache entries and is never re-extracted.</p>
+<p>The following diagram shows the architecture.</p>
+
+<div class="fig">                 &#9484;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9488;
+ user turn &#9472;&#9472;&#9472;&#9472;&#9472;&#9658;&#9474;  Amazon Bedrock AgentCore Runtime             &#9474;
+ {user_id,       &#9474;    Strands agent &#183; Amazon Bedrock models      &#9474;
+  prompt,        &#9474;                                               &#9474;
+  s3_uri?,       &#9474;  Turn 1: extract + answer + async summarize   &#9474;
+  model}         &#9474;  Turn 2+: answer from summary, escalate       &#9474;
+                 &#9492;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9516;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9496;
+                                 &#9474; read/write per-tier keys
+                 &#9484;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9660;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9488;
+                 &#9474;  Amazon ElastiCache (shared, VPC-internal)    &#9474;
+                 &#9474;   file:{id}:text      full extracted text     &#9474;
+                 &#9474;   file:{id}:summary   compact summary         &#9474;
+                 &#9474;   file:{id}:page:{n}:png    page encoding     &#9474;
+                 &#9474;   file:{id}:page:{n}:vision:{qhash}  answer    &#9474;
+                 &#9492;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9496;
+   raw documents &#8593; Amazon S3          models &#8593; Amazon Bedrock</div>
+<p class="caption">Figure 1 — Multi-tiered cache architecture. The agent runs on AgentCore Runtime; each tier of extracted work is cached in Amazon ElastiCache and keyed by document content hash. An editable AWS-component diagram is provided in <code>multi-tier-architecture.drawio</code>.</p>
+
+<h2>Prerequisites</h2>
+<p>To implement this solution, you need the following:</p>
+<ul>
+  <li>An AWS account with access to Amazon Bedrock foundation models in your Region.</li>
+  <li>An agent hosted on Amazon Bedrock AgentCore Runtime (this example uses the Strands Agents SDK).</li>
+  <li>An Amazon S3 bucket for uploaded documents and generated artifacts.</li>
+  <li>An Amazon ElastiCache cluster reachable from the runtime's Amazon Virtual Private Cloud (Amazon VPC).</li>
+  <li>The runtime configured in VPC network mode, with a gateway VPC endpoint for Amazon S3 and interface VPC endpoints for Amazon Bedrock, AgentCore, Amazon CloudWatch Logs, and Amazon Elastic Container Registry (Amazon ECR).</li>
+  <li>Familiarity with Python.</li>
+</ul>
+
+<h2>Turn 1: extract once, cache every tier</h2>
+<p>The first time a document is referenced, the agent does the expensive work once and populates every cache tier.</p>
+<ol>
+  <li><strong>Download and extract deterministically.</strong> The agent fetches the file from Amazon S3 and extracts its full text using local libraries only, with no model call. Text-native PDFs use the PDF text layer, scanned pages fall through to OCR, and modern Office files (DOCX, PPTX, XLSX) are parsed by their respective Python libraries. The text is written to <code>file:{id}:text</code>.</li>
+  <li><strong>Cache page image encodings.</strong> Every page is rendered once to a PNG bitmap and stored under <code>file:{id}:page:{n}:png</code> with its page number. Rasterization is the most CPU-intensive part of image handling, so doing it once up front means later image questions never pay for it again.</li>
+  <li><strong>Answer the turn-1 question</strong> from the freshly extracted text.</li>
+  <li><strong>Summarize asynchronously.</strong> In the background, a low-cost foundation model produces a compact summary of the text and writes it to <code>file:{id}:summary</code>. The summary includes a per-page image inventory: for each page, what it is about and which figures, charts, tables, or photographs appear on it, tagged with the page number. Summarizing does not block the turn-1 response.</li>
+</ol>
+<p>Keys are content-addressed: <code>file_id</code> is a hash of the file bytes. Re-uploading the same document resolves to the same keys, so extraction happens once per unique document across the whole system.</p>
+
+<h2>Turn 2 and beyond: answer from the cheapest sufficient tier</h2>
+<p>Follow-up turns read from the cache instead of re-reading the document.</p>
+<ol>
+  <li><strong>Answer from the summary.</strong> The default path reads <code>file:{id}:summary</code> and answers against that compact summary using the user-selected model. No download, no re-extraction, no vision.</li>
+  <li><strong>Escalate to full text.</strong> If the summary lacks the detail the question needs, a sentinel tool returns <code>file:{id}:text</code> from the cache — a pure cache read with no model extraction and no Amazon S3 access.</li>
+  <li><strong>Escalate to images.</strong> If the answer requires visual inspection — a signature, a stamp, a chart shape, a photograph, or page layout — the agent calls the image sentinel. It resolves the file from the cache by its Amazon S3 URI, serves the cached page encoding, and runs vision only for the specific page and question. The result is cached under <code>file:{id}:page:{n}:vision:{qhash}</code>, so an identical question later is a pure cache read.</li>
+</ol>
+<p>When a page's encoding is already cached, the agent serves it without downloading the raw file from Amazon S3 and without re-opening the document. The raw file is fetched only on a genuine cache miss.</p>
+
+<h2>Selective image retrieval: send only the pages that matter</h2>
+<p>This is the central objective of the design. A naive multimodal agent that needs to inspect a document sends every page image to the model. For a 30-page report, that is 30 large image payloads in the context window, most of them irrelevant to the question, which raises token cost and latency and dilutes the model's attention across pages it does not need.</p>
+<p>The multi-tiered cache avoids this by using the summary as an index into the images. The per-page image inventory records which pages exist, what each page is about, and the figures on each page with their page numbers. That inventory is cheap text and is always in context because it lives in the summary tier.</p>
+<p>When a question needs visual detail, the agent reads the inventory, identifies the specific pages whose figures are relevant, and requests only those page encodings. The model receives the extracted text plus a small, targeted set of page images. For a 30-page financial report where the user asks about a revenue chart, the inventory records that the chart is figure 2 on page 6. The agent requests the page 6 encoding alone. One image enters the context instead of thirty, and the answer is grounded in exactly the page that contains the chart.</p>
+<p>This makes retrieval accurate and compact at the same time. It is accurate because the inventory tells the agent precisely which pages carry the relevant visual. It is compact because only the matching page encodings enter the context. And it remains complete because the text tier still supplies the full narrative and the inventory guarantees no relevant figure is missed.</p>
+
+<h3>Measured: asking about one page sends one image</h3>
+<p>The following numbers come from the reference implementation on an 8-page document, comparing a targeted question against a full-document visual inspection. Each image request logs which pages it sends to the vision model and the total image payload.</p>
+<table>
+  <thead>
+    <tr><th>Question</th><th class="num">Pages sent to vision</th><th class="num">Image payload</th><th class="num">Share of document</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>&ldquo;Describe page 3&rdquo;</td><td class="num">1 of 8 (page 3 only)</td><td class="num">2.5 MB</td><td class="num">12%</td></tr>
+    <tr><td>&ldquo;Inspect every page&rdquo; (naive baseline)</td><td class="num">8 of 8</td><td class="num">22.8 MB</td><td class="num">100%</td></tr>
+  </tbody>
+</table>
+<p>Asking about page 3 sent a single page image, 2.5 MB, to the model. Forcing a whole-document inspection sent all eight pages, 22.8 MB. For the targeted question, the agent put roughly one-ninth of the visual payload into the context, and the answer was grounded in exactly the page that held the photographs. The saving scales with document size: on a 30-page report where a question touches one figure, the selective path sends about 3% of the image payload a naive agent would load.</p>
+<p>Each image request emits a log line that makes the saving auditable per turn:</p>
+<pre><code>[imgsel] request  total_pages=8  requested='3'  pages_sent=[3]  n_images=1
+[imgsel] sent     pages_sent=1/8  image_bytes=2,588,170  pct_of_doc=12%</code></pre>
+
+<h2>The cache key schema</h2>
+<p>Every tier maps to a content-addressed key in Amazon ElastiCache. Text-heavy tiers key on the file content hash alone so they deduplicate across conversations; a per-conversation index tracks which files a given chat can reference.</p>
+<pre><code>conv:{conversation_id}:files          set of file_ids referenced in this chat
+conv:{conversation_id}:{file_id}:meta filename, page count, content type, S3 URI
+file:{file_id}:text                   deterministic full extracted text
+file:{file_id}:summary                async compact summary (turn-2 default)
+file:{file_id}:pdf                     normalized document bytes (skips S3 re-read)
+file:{file_id}:page:{n}:png           rasterized page encoding, per page number
+file:{file_id}:page:{n}:vision:{qh}   vision answer; qh = hash of the question</code></pre>
+<p>Two hashing rules keep results correct. Page encodings are prompt-independent, so a page's rendered PNG is keyed by page number alone and reused across every question about that page. Vision results are prompt-dependent, so the question hash is part of the key: two different questions about the same page never collide, and an identical question reuses the cached answer.</p>
+
+<h2>How the cache is implemented</h2>
+<p>The cache logic is small and sits behind a narrow interface so the agent's tools never know which store backs it. Every expensive tier is served through the same get-or-compute pattern: check the cache, and on a miss acquire a short distributed lock, re-check, compute once, and store. The lock (<code>SET NX PX</code>) stops two concurrent turns from rendering or vision-processing the same page twice.</p>
+<pre><code>def get_or_rasterize(conversation_id, file_id, page, raster_fn) -&gt; bytes:
+    """Return the cached PNG for a page, or render once via raster_fn() on miss."""
+    key = f"file:{file_id}:page:{page}:png"
+    cached = cache.get(key)
+    if cached is not None:
+        log_cache("HIT", "raster", file_id, page=page)
+        return cached
+    got = cache.acquire_lock(key)          # SET NX PX
+    try:
+        cached = cache.get(key)            # re-check after acquiring the lock
+        if cached is not None:
+            return cached
+        log_cache("MISS", "raster", file_id, page=page)
+        data = raster_fn()                 # expensive render, done once
+        cache.set(key, data)
+        return data
+    finally:
+        if got:
+            cache.release_lock(key)</code></pre>
+<p>Vision results reuse the rendered page across every question but key on the prompt hash, because the model's answer depends on what was asked:</p>
+<pre><code>def get_or_vision(conversation_id, file_id, ref, prompt, vision_fn) -&gt; str:
+    ph = sha256(prompt)[:12]                       # answer depends on the question
+    key = f"file:{file_id}:{ref}:vision:{ph}"      # ref = "page:4" or "region:&lt;h&gt;"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = vision_fn()                           # the multi-second Bedrock call
+    cache.set(key, result)
+    return result</code></pre>
+<p>The image sentinel is the only tool that pulls pixels. On a warm turn it resolves the file by its Amazon S3 URI through the conversation index and serves the cached page encoding, so it never re-downloads or re-opens the document:</p>
+<pre><code>@tool
+def request_document_image(s3_uri, pages="", regions="", question=""):
+    """SENTINEL: inspect specific pages/regions visually. Call ONLY when the text
+    cannot answer (signatures, stamps, chart shapes, photos, layout)."""
+    conv = current_conversation()
+    meta = find_file_by_s3_uri(conv, s3_uri)       # resolve id from cache, no S3 GET
+    file_id = meta["file_id"] if meta else None
+    for page in parse_pages(pages, total=meta["pages"]):
+        png = get_or_rasterize(conv, file_id, page, lambda: render_on_miss(s3_uri, page))
+        answer = get_or_vision(conv, file_id, f"page:{page}", question,
+                               lambda: vision_call(png, question))</code></pre>
+<p>Amazon ElastiCache stores bytes, so a one-byte type tag lets the backend reconstruct the original Python type on read:</p>
+<pre><code>@staticmethod
+def _encode(value) -&gt; bytes:
+    if isinstance(value, (bytes, bytearray)): return b"b" + bytes(value)
+    if isinstance(value, str):                return b"s" + value.encode("utf-8")
+    if isinstance(value, set):                return b"x" + json.dumps(sorted(value)).encode()
+    return b"j" + json.dumps(value, default=str).encode("utf-8")</code></pre>
+
+<h2>Durable keys with Amazon Bedrock AgentCore Memory</h2>
+<p>When a document is first registered, the agent writes a small manifest to Amazon Bedrock AgentCore Memory recording the file's cache keys, its Amazon S3 URI, and its page count. If the microVM is later recycled, a new session retrieves the manifest from AgentCore Memory and reads the tiers straight from the durable Amazon ElastiCache cache, so the document is never re-extracted. The manifest is the durable pointer; ElastiCache holds the durable data.</p>
+<pre><code>store_cache_manifest(conversation_id, user_id, {
+    "file_id": file_id, "filename": filename, "s3_uri": s3_uri, "pages": pages,
+    "keys": {
+        "text":     "file:{id}:text",
+        "summary":  "file:{id}:summary",
+        "pdf":      "file:{id}:pdf",
+        "page_png": "file:{id}:page:{n}:png",
+    },
+})</code></pre>
+
+<h2>Results</h2>
+<p>We measured per-operation cost across three documents of different sizes with the Amazon ElastiCache backend. The numbers isolate the cost of each operation the cache serves, so the saving from a cache hit is the difference between the cold operation and a warm cache read.</p>
+<table>
+  <thead>
+    <tr><th>Document</th><th class="num">S3 download</th><th class="num">Text extract</th><th class="num">Page raster (cold)</th><th class="num">ElastiCache read (warm)</th><th class="num">Vision call (cold)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>23 MB, 8 pages</td><td class="num">1,537</td><td class="num">65</td><td class="num">482</td><td class="num">~0.5</td><td class="num">6,018</td></tr>
+    <tr><td>275 KB, 9 pages</td><td class="num">220</td><td class="num">35</td><td class="num">57</td><td class="num">~0.5</td><td class="num">5,472</td></tr>
+    <tr><td>2 MB flyer</td><td class="num">171</td><td class="num">219</td><td class="num">155</td><td class="num">~0.5</td><td class="num">4,909</td></tr>
+  </tbody>
+</table>
+<p>All times are median milliseconds. Amazon ElastiCache reported server-side command latency of roughly 2 microseconds for GET and 8 microseconds for SET during the test; including the VPC network hop, the end-to-end read is well under a millisecond (approximately 0.5 ms). That is four orders of magnitude cheaper than the 5&ndash;6 second vision call it replaces.</p>
+<p>The vision tier dominates, which is why the sentinel gate matters. The architecture pays the multi-second vision cost only when a question genuinely needs pixels, and only once per unique page-and-question. Every repeat is a sub-millisecond cache read. On an image-heavy document with several follow-up image questions, avoiding even a handful of redundant vision calls saves tens of seconds of cumulative latency and the corresponding token cost. The extracted text and summary reads are similarly sub-millisecond and, because they live in Amazon ElastiCache, survive a microVM recycle and are shared across sessions.</p>
+<p>The end-to-end turn time a user sees also includes the answering model generating its response, which is independent of the cache. The cache removes the retrieval and extraction cost; it does not change how long the model takes to write its answer.</p>
+
+<h2>Observability</h2>
+<p>Each tool emits a structured cache event on every read: the tier (summary, text, raster, or vision), whether it was a hit or miss, and the file it referenced. These events land in Amazon CloudWatch and drive a live cache activity panel, so a per-turn badge shows which tiers were hit:</p>
+<pre><code>CACHE  2 hit / 0 miss (100%)  &#183;  summary: 1/1  &#183;  text: 1/1
+CACHE  1 hit / 1 miss (50%)   &#183;  raster: 1/1   &#183;  vision: 0/1</code></pre>
+<p>The second line is the signature of a first-time image question: the page encoding is a hit because turn 1 pre-rendered it, and the vision result is a miss because the specific question has not been asked before. To confirm the runtime is using the cache, watch the Amazon ElastiCache <code>SetTypeCmds</code> and <code>GetTypeCmds</code> metrics, which track actual command volume.</p>
+
+<h2>Trying it out: the Streamlit application</h2>
+<p>The reference implementation ships with a Streamlit chat application that exercises every tier of the cache and surfaces what the agent did on each turn. It is a convenient way to see the pattern working before wiring the runtime into your own front end. The screenshots below walk through a typical session.</p>
+
+<h3>Uploading a document and asking the first question</h3>
+<p>Each chat has its own uploader that accepts PDFs, images, and audio or video files. Uploaded files are scoped to the conversation they were attached in, so switching chats never mixes documents. The first question about a new file is the cold turn: the agent extracts the text, pre-renders the page encodings, and answers, while the summary is generated in the background.</p>
+<!-- <img src="screenshots/01-upload-first-question.png" alt="Chat view with a PDF attached and the first answer rendered" style="max-width:100%;border:1px solid #e3e8ee;border-radius:8px;" /> -->
+<p class="caption">Figure 2 — Uploading a document and asking the first question.</p>
+
+<h3>Selecting the backend and model per chat</h3>
+<p>Two dropdowns at the top of each chat control how the turn is handled. The model selector chooses which foundation model answers the question, and the selection is sent to the runtime as part of the request payload, so different chats can use different models. This lets you trade answer quality against latency and cost on a per-conversation basis.</p>
+<!-- <img src="screenshots/02-backend-model-selector.png" alt="Per-chat backend and model selector dropdowns" style="max-width:100%;border:1px solid #e3e8ee;border-radius:8px;" /> -->
+<p class="caption">Figure 3 — Per-chat backend and model selectors.</p>
+
+<h3>Watching the cache work on follow-up turns</h3>
+<p>Under each assistant response, an Agent Activity panel lists the tools the agent called and how long each took, and a cache badge summarizes which tiers were hit. On a follow-up question answered from the cached summary, the badge shows a summary hit and no vision call. On a first-time image question, it shows a page-encoding hit and a single vision miss; ask the same question again and both are hits. This makes the cost model visible turn by turn.</p>
+<!-- <img src="screenshots/03-cache-badge.png" alt="Assistant reply with the Agent Activity panel and cache badge showing summary and raster hits" style="max-width:100%;border:1px solid #e3e8ee;border-radius:8px;" /> -->
+<p class="caption">Figure 4 — The Agent Activity panel and per-turn cache badge.</p>
+
+<h3>Selective image retrieval in the UI</h3>
+<p>When you ask about a specific page, the Agent Activity panel shows the image sentinel firing for that page alone. A question such as &ldquo;describe the photographs on page 3&rdquo; sends only the page-3 encoding to the vision model, which you can confirm in the activity trace and in the runtime logs.</p>
+<!-- <img src="screenshots/04-selective-page.png" alt="Page-specific question with the activity trace showing a single page sent to vision" style="max-width:100%;border:1px solid #e3e8ee;border-radius:8px;" /> -->
+<p class="caption">Figure 5 — A page-specific question sends a single page image to the model.</p>
+
+<h3>Inspecting runtime logs from the sidebar</h3>
+<p>The sidebar includes a runtime logs viewer with separate tabs for the document agent and the connected services. It streams the same structured cache and image-selection events described earlier, so you can correlate what the UI shows with the tier-level activity on the runtime without leaving the application.</p>
+<!-- <img src="screenshots/05-runtime-logs.png" alt="Sidebar runtime logs viewer showing cache hit/miss and image-selection log lines" style="max-width:100%;border:1px solid #e3e8ee;border-radius:8px;" /> -->
+<p class="caption">Figure 6 — The sidebar runtime logs viewer.</p>
+
+<h2>Sizing and deployment considerations</h2>
+<ul>
+  <li><strong>Cluster size.</strong> A single-node cache is enough for a team-scale deployment. Page encodings are the largest entries; size the node for the number of concurrently active documents times their page count, not the total corpus.</li>
+  <li><strong>Networking.</strong> Reaching Amazon ElastiCache requires the runtime in VPC network mode. VPC mode removes default egress, so add a gateway VPC endpoint for Amazon S3 and interface VPC endpoints for Amazon Bedrock, AgentCore, Amazon CloudWatch Logs, and Amazon ECR to preserve access to those services.</li>
+  <li><strong>Availability zones.</strong> AgentCore Runtime supports only specific Availability Zones. Pin the private subnets to supported zones explicitly rather than relying on automatic selection, or the runtime update fails.</li>
+  <li><strong>Eviction.</strong> Configure a <code>maxmemory</code> policy of <code>allkeys-lru</code> so the least recently used entries are evicted first under pressure.</li>
+  <li><strong>Security.</strong> Enable in-transit and at-rest encryption on the cache, and scope the runtime's security group so only the agent can reach the cache port.</li>
+</ul>
+
+<h2>Clean up</h2>
+<p>To avoid ongoing charges, delete the resources you created when you are finished. The Amazon ElastiCache node and the interface VPC endpoints incur hourly charges whether or not the agent is handling traffic, so remove them promptly.</p>
+<ol>
+  <li><strong>Delete the CloudFormation stack.</strong> If you deployed with the provided template, deleting the stack removes the AgentCore Runtime, the Amazon ElastiCache cluster, the VPC endpoints, the VPC and subnets, and the security groups in one operation:
+    <pre><code>aws cloudformation delete-stack --stack-name &lt;your-stack-name&gt;
+aws cloudformation wait stack-delete-complete --stack-name &lt;your-stack-name&gt;</code></pre>
+    Alternatively, if you only want to stop the recurring cache and networking charges but keep the agent running, redeploy with the Redis option disabled. That reverts the runtime to public networking and tears down the Amazon ElastiCache cluster and the VPC endpoints.</li>
+  <li><strong>Confirm the Amazon ElastiCache cluster is gone.</strong> Verify no cluster remains, since it is the largest standing cost:
+    <pre><code>aws elasticache describe-cache-clusters --query "CacheClusters[].CacheClusterId"</code></pre></li>
+  <li><strong>Confirm the interface VPC endpoints are gone.</strong> Each interface endpoint bills hourly:
+    <pre><code>aws ec2 describe-vpc-endpoints --query "VpcEndpoints[].VpcEndpointId"</code></pre></li>
+  <li><strong>Empty and remove the Amazon S3 bucket</strong> if you no longer need the uploaded documents and generated artifacts. Amazon S3 storage is inexpensive but not free, and the bucket must be emptied before it can be deleted.</li>
+  <li><strong>Delete the Amazon Bedrock AgentCore Memory resource</strong> if it was created outside the stack, and remove the Amazon CloudWatch log groups if you do not need the retained logs.</li>
+</ol>
+<p>Amazon Bedrock model invocations are billed per request, so they stop incurring cost as soon as you stop sending traffic; there is no standing charge to remove for the models themselves.</p>
+
+<h2>Conclusion</h2>
+<p>Combining Amazon Bedrock AgentCore Runtime with a multi-tiered cache in Amazon ElastiCache turns a document agent from something that re-reads the file on every turn into one that does the expensive work once and reuses it. AgentCore keeps each session pinned to a warm microVM with an open cache connection; Amazon ElastiCache holds the extracted text, summary, page encodings, and vision results across sessions and replicas; and Amazon Bedrock AgentCore Memory keeps a durable manifest of the cache keys. The agent answers from the cheapest sufficient tier and gates the expensive vision path behind an explicit decision, sending only the page images a question actually needs.</p>
+<p>The result is an agent that stays fast and cost-efficient on the workload where naive implementations fall down: long conversations over large, image-heavy documents. The same tiering principle extends to other retrieval-heavy agents — cache each unit of expensive work once, address it by content, and let the agent climb the tiers only as far as each question requires.</p>
+
+</body>
+</html>
